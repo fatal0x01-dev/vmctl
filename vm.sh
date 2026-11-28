@@ -2,12 +2,13 @@
 
 set -e
 
-BASE_VM_DIR="/mnt/storage02/VM"
+BASE_VM_DIR="/mnt/storage03/VM"
 ISO_DIR="/mnt/ISO"
 FW_DIR="/usr/share/OVMF"
 
-OVMF_CODE="$FW_DIR/OVMF_CODE_4M.fd"
-OVMF_VARS_TEMPLATE="$FW_DIR/OVMF_VARS_4M.fd"
+# Script defaults; override per VM with --ovmf-code / --ovmf-vars
+DEFAULT_OVMF_CODE="$FW_DIR/OVMF_CODE_4M.fd"
+DEFAULT_OVMF_VARS="$FW_DIR/OVMF_VARS_4M.fd"
 
 # --------------------------------------------------
 # Defaults (used when vm.conf lacks a key, so old
@@ -20,6 +21,10 @@ set_defaults() {
     DISK=""
     ISO=""
     ADDITIONAL_ISO=""
+
+    MACHINE=""                 # empty = no -machine arg (QEMU default), e.g. q35 | pc | q35,accel=kvm
+    OVMF_CODE="$DEFAULT_OVMF_CODE"   # UEFI firmware (read-only)
+    OVMF_VARS="$DEFAULT_OVMF_VARS"   # UEFI vars TEMPLATE (copied per VM on first boot)
 
     NET="user"                 # user | bridge | tap | none
     BRIDGE="br0"               # for NET=bridge
@@ -86,6 +91,10 @@ parse_common_opt() {
         --no-iso)   ISO="";                     SHIFT_N=1 ;;
         --additional-iso)    ADDITIONAL_ISO="$2"; SHIFT_N=2 ;;
         --no-additional-iso) ADDITIONAL_ISO="";   SHIFT_N=1 ;;
+        --machine)  MACHINE="$2";               SHIFT_N=2 ;;
+        --no-machine) MACHINE="";               SHIFT_N=1 ;;
+        --ovmf-code) OVMF_CODE="$2";            SHIFT_N=2 ;;
+        --ovmf-vars) OVMF_VARS="$2";            SHIFT_N=2 ;;
         --net)      NET="$2";                   SHIFT_N=2 ;;
         --bridge)   BRIDGE="$2";                SHIFT_N=2 ;;
         --tap)      TAP="$2";                   SHIFT_N=2 ;;
@@ -132,6 +141,9 @@ write_conf() {
         echo "DISK=$(printf %q "$DISK")"
         echo "ISO=$(printf %q "$ISO")"
         echo "ADDITIONAL_ISO=$(printf %q "$ADDITIONAL_ISO")"
+        echo "MACHINE=$(printf %q "$MACHINE")"
+        echo "OVMF_CODE=$(printf %q "$OVMF_CODE")"
+        echo "OVMF_VARS=$(printf %q "$OVMF_VARS")"
         echo "# NET selects the active backend; only its matching setting is used."
         echo "NET=$(printf %q "$NET")  # active backend"
         if [[ "$NET" == "bridge" ]]; then
@@ -402,15 +414,33 @@ boot_vm() {
         exit 1
     }
 
+    # Fall back to script defaults if the config left these empty
+    [[ -z "$OVMF_CODE" ]] && OVMF_CODE="$DEFAULT_OVMF_CODE"
+    [[ -z "$OVMF_VARS" ]] && OVMF_VARS="$DEFAULT_OVMF_VARS"
+
+    [[ -f "$OVMF_CODE" ]] || {
+        echo "[-] OVMF_CODE not found:"
+        echo "    $OVMF_CODE"
+        exit 1
+    }
+
     # Per-VM UEFI variable store (so VMs don't share/overwrite NVRAM)
     VARS_FILE="$VM_DIR/OVMF_VARS.fd"
-    [[ -f "$VARS_FILE" ]] || cp "$OVMF_VARS_TEMPLATE" "$VARS_FILE"
+    if [[ ! -f "$VARS_FILE" ]]; then
+        [[ -f "$OVMF_VARS" ]] || {
+            echo "[-] OVMF_VARS template not found:"
+            echo "    $OVMF_VARS"
+            exit 1
+        }
+        cp "$OVMF_VARS" "$VARS_FILE"
+    fi
 
     local ARGS=(
         -enable-kvm
         -m "$RAM"
         -smp "$CPU"
         -cpu host
+        ${MACHINE:+-machine "$MACHINE"}
         -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE"
         -drive "if=pflash,format=raw,file=$VARS_FILE"
         -drive "file=$DISK_PATH,if=virtio,format=qcow2"
@@ -496,6 +526,8 @@ boot_vm() {
     echo "    Name    : $NAME"
     echo "    RAM     : $RAM"
     echo "    CPU     : $CPU"
+    echo "    Machine : ${MACHINE:-<qemu default>}"
+    echo "    OVMF    : $OVMF_CODE"
     echo "    Network : $NET ($NIC${MAC:+, $MAC})"
     echo "    Display : $DISPLAY_TYPE / $GPU_DEV"
     echo
@@ -608,6 +640,10 @@ Commands:
 Options (create / set / boot):
 
   --ram 8              --cpu 6
+  --machine q35        --no-machine   (QEMU -machine; default: none passed)
+  --ovmf-code /path/OVMF_CODE.fd      (default: script's OVMF_CODE_4M.fd)
+  --ovmf-vars /path/OVMF_VARS.fd      (template copied to the VM on first boot;
+                                       default: script's OVMF_VARS_4M.fd)
   --iso file.iso       --no-iso
   --additional-iso /path/to/tools.iso  --no-additional-iso
   --net user|bridge|tap|none
@@ -625,6 +661,8 @@ Examples:
   vm set win11 --net bridge --bridge br0 --nic e1000e
   vm boot win11 --net user --hostfwd tcp::2222-:22
   vm boot ubuntu --display vnc --vnc 1 --gpu virtio-vga
+  vm set win11 --machine q35 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \\
+               --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.ms.fd
   vm boot dev --share src:/home/me/src:mapped-xattr --share iso:/mnt/ISO:none
 
 EOF

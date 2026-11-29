@@ -2,7 +2,7 @@
 
 set -e
 
-BASE_VM_DIR="/mnt/storage03/VM"
+BASE_VM_DIR="/mnt/storage02/VM"
 ISO_DIR="/mnt/ISO"
 FW_DIR="/usr/share/OVMF"
 

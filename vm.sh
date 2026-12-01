@@ -34,8 +34,12 @@ set_defaults() {
     HOSTFWD=""                 # user-mode only, e.g. tcp::2222-:22,tcp::8080-:80
 
     GPU="virtio-vga-gl"        # virtio-vga-gl | virtio-vga | qxl-vga | VGA | none
-    DISPLAY_TYPE="gtk-gl"      # gtk-gl | gtk | sdl | vnc | none
+    DISPLAY_TYPE="gtk-gl"      # gtk-gl | gtk | sdl | vnc | spice | none
     VNC_DISPLAY="0"            # for DISPLAY_TYPE=vnc (port 5900+N)
+    SPICE_PORT="5900"          # for DISPLAY_TYPE=spice
+    SPICE_ADDR="127.0.0.1"     # SPICE bind address (no auth, keep on localhost)
+    SPICE_AGENT="on"           # on | off  -> spice-vdagent channel (clipboard)
+    SPICE_PASS=""              # SPICE password; empty = no auth (disable-ticketing)
 
     # tag:hostpath:security_model  (multiple separated by ';')
     SHARES="hostshare:/mnt/storage01/shared:none;hosttools:/mnt/storage01/tools:passthrough"
@@ -104,6 +108,10 @@ parse_common_opt() {
         --gpu)      GPU="$2";                   SHIFT_N=2 ;;
         --display)  DISPLAY_TYPE="$2";          SHIFT_N=2 ;;
         --vnc)      VNC_DISPLAY="$2";           SHIFT_N=2 ;;
+        --spice-port) SPICE_PORT="$2";          SHIFT_N=2 ;;
+        --spice-addr) SPICE_ADDR="$2";          SHIFT_N=2 ;;
+        --spice-agent) SPICE_AGENT="$2";        SHIFT_N=2 ;;
+        --spice-pass) SPICE_PASS="$2";          SHIFT_N=2 ;;
         --no-share)
             SHARES=""; SHARES_OVERRIDDEN=1;     SHIFT_N=1 ;;
         --share)
@@ -128,8 +136,12 @@ validate_config() {
         *) echo "[-] Invalid --net '$NET' (user|bridge|tap|none)"; exit 1 ;;
     esac
     case "$DISPLAY_TYPE" in
-        gtk-gl|gtk|sdl|vnc|none) ;;
-        *) echo "[-] Invalid --display '$DISPLAY_TYPE' (gtk-gl|gtk|sdl|vnc|none)"; exit 1 ;;
+        gtk-gl|gtk|sdl|vnc|spice|none) ;;
+        *) echo "[-] Invalid --display '$DISPLAY_TYPE' (gtk-gl|gtk|sdl|vnc|spice|none)"; exit 1 ;;
+    esac
+    case "$SPICE_AGENT" in
+        on|off) ;;
+        *) echo "[-] Invalid --spice-agent '$SPICE_AGENT' (on|off)"; exit 1 ;;
     esac
 }
 
@@ -166,6 +178,10 @@ write_conf() {
         echo "GPU=$(printf %q "$GPU")"
         echo "DISPLAY_TYPE=$(printf %q "$DISPLAY_TYPE")"
         echo "VNC_DISPLAY=$(printf %q "$VNC_DISPLAY")"
+        echo "SPICE_PORT=$(printf %q "$SPICE_PORT")"
+        echo "SPICE_ADDR=$(printf %q "$SPICE_ADDR")"
+        echo "SPICE_AGENT=$(printf %q "$SPICE_AGENT")"
+        echo "SPICE_PASS=$(printf %q "$SPICE_PASS")"
         echo "SHARES=$(printf %q "$SHARES")"
     } > "$conf"
 }
@@ -498,6 +514,35 @@ boot_vm() {
         gtk)    ARGS+=(-display "gtk,zoom-to-fit=on") ;;
         sdl)    ARGS+=(-display sdl) ;;
         vnc)    ARGS+=(-display none -vnc ":$VNC_DISPLAY") ;;
+        spice)
+            # Headless SPICE server; reach it over an SSH tunnel with a client
+            # like remote-viewer (virt-viewer package).
+            local SPICE_OPTS="port=$SPICE_PORT,addr=$SPICE_ADDR"
+            if [[ -n "$SPICE_PASS" ]]; then
+                # password-secret (not the deprecated inline password=). Note:
+                # data= is still visible in the host process list via ps.
+                ARGS+=(-object "secret,id=spicesec0,data=$SPICE_PASS,format=raw")
+                SPICE_OPTS+=",password-secret=spicesec0"
+            else
+                # No password: disable-ticketing lets clients connect freely,
+                # so keep SPICE_ADDR on 127.0.0.1.
+                SPICE_OPTS+=",disable-ticketing=on"
+                if [[ "$SPICE_ADDR" != "127.0.0.1" && "$SPICE_ADDR" != "localhost" ]]; then
+                    echo "[!] SPICE bound to $SPICE_ADDR with no password - exposed to the network"
+                fi
+            fi
+            ARGS+=(-display none -spice "$SPICE_OPTS")
+            # SPICE_AGENT=on adds the virtio-serial + spicevmc channel that
+            # carries spice-vdagent (clipboard, dynamic resolution). Guest needs:
+            #   apt install spice-vdagent && systemctl enable --now spice-vdagentd
+            if [[ "$SPICE_AGENT" == "on" ]]; then
+                ARGS+=(
+                    -device virtio-serial-pci
+                    -chardev spicevmc,id=spicechannel0,name=vdagent
+                    -device virtserialport,chardev=spicechannel0,name=com.redhat.spice.0
+                )
+            fi
+            ;;
         none)   ARGS+=(-display none) ;;
     esac
 
@@ -530,6 +575,10 @@ boot_vm() {
     echo "    OVMF    : $OVMF_CODE"
     echo "    Network : $NET ($NIC${MAC:+, $MAC})"
     echo "    Display : $DISPLAY_TYPE / $GPU_DEV"
+    if [[ "$DISPLAY_TYPE" == "spice" ]]; then
+        local SPICE_AUTH="none"; [[ -n "$SPICE_PASS" ]] && SPICE_AUTH="password"
+        echo "    SPICE   : $SPICE_ADDR:$SPICE_PORT  (agent: $SPICE_AGENT, auth: $SPICE_AUTH)"
+    fi
     echo
 
     exec qemu-system-x86_64 "${ARGS[@]}"
@@ -652,7 +701,10 @@ Options (create / set / boot):
   --nic virtio-net-pci|e1000|e1000e|rtl8139|vmxnet3
   --mac 52:54:00:..    --hostfwd tcp::2222-:22,tcp::8080-:80   (user net)
   --gpu virtio-vga-gl|virtio-vga|qxl-vga|VGA|none
-  --display gtk-gl|gtk|sdl|vnc|none      --vnc 0   (VNC display number)
+  --display gtk-gl|gtk|sdl|vnc|spice|none   --vnc 0   (VNC display number)
+  --spice-port 5900    --spice-addr 127.0.0.1   (with --display spice)
+  --spice-agent on|off (spice-vdagent channel: clipboard + dynamic resolution)
+  --spice-pass PASS    (SPICE password; empty = no auth / disable-ticketing)
   --share tag:/host/path[:security]      (repeatable; first one replaces defaults)
   --no-share
 
@@ -661,6 +713,7 @@ Examples:
   vm set win11 --net bridge --bridge br0 --nic e1000e
   vm boot win11 --net user --hostfwd tcp::2222-:22
   vm boot ubuntu --display vnc --vnc 1 --gpu virtio-vga
+  vm boot ubuntu --display spice --spice-port 5900 --gpu qxl-vga
   vm set win11 --machine q35 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \\
                --ovmf-vars /usr/share/OVMF/OVMF_VARS_4M.ms.fd
   vm boot dev --share src:/home/me/src:mapped-xattr --share iso:/mnt/ISO:none

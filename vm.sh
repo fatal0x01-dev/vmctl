@@ -31,7 +31,8 @@ set_defaults() {
     TAP="tap0"                 # for NET=tap
     NIC="virtio-net-pci"       # virtio-net-pci | e1000 | e1000e | rtl8139 | vmxnet3 ...
     MAC=""                     # empty = QEMU picks one
-    HOSTFWD=""                 # user-mode only, e.g. tcp::2222-:22,tcp::8080-:80
+    HOSTFWD=""                 # user-mode only, raw QEMU syntax, e.g. tcp::2222-:22,tcp::8080-:80
+    PORTS=""                   # user-mode only, managed by --port: proto:[addr]:hostport:guestport,...
 
     GPU="virtio-vga-gl"        # virtio-vga-gl | virtio-vga | qxl-vga | VGA | none
     DISPLAY_TYPE="gtk-gl"      # gtk-gl | gtk | sdl | vnc | spice | none
@@ -80,6 +81,110 @@ random_mac() {
         $((RANDOM % 256)) $((RANDOM % 256)) $((RANDOM % 256))
 }
 
+valid_port() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+# Normalise a --port spec into the canonical stored form
+#   proto:addr:hostport:guestport   (addr may be empty = all host interfaces)
+# Accepted input:
+#   8080                  -> tcp::8080:8080
+#   2222:22               -> tcp::2222:22
+#   udp:5353:53           -> udp::5353:53
+#   127.0.0.1:2222:22     -> tcp:127.0.0.1:2222:22
+#   tcp:127.0.0.1:2222:22 -> tcp:127.0.0.1:2222:22
+normalize_port() {
+    local in="${1,,}" proto="tcp" addr="" host guest
+    local -a f
+    IFS=':' read -ra f <<< "$in"
+
+    if [[ "${f[0]}" == "tcp" || "${f[0]}" == "udp" ]]; then
+        proto="${f[0]}"
+        f=("${f[@]:1}")
+    fi
+
+    case ${#f[@]} in
+        1) host="${f[0]}"; guest="${f[0]}" ;;
+        2) host="${f[0]}"; guest="${f[1]}" ;;
+        3) addr="${f[0]}"; host="${f[1]}"; guest="${f[2]}" ;;
+        *) echo "[-] Invalid --port '$1' ([tcp|udp:][addr:]hostport[:guestport])" >&2; exit 1 ;;
+    esac
+
+    if ! valid_port "$host" || ! valid_port "$guest"; then
+        echo "[-] Invalid port number in --port '$1' (1-65535)" >&2
+        exit 1
+    fi
+    # QEMU's hostfwd hostaddr is IPv4 only
+    if [[ -n "$addr" && ! "$addr" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        echo "[-] Invalid bind address in --port '$1' (IPv4 only)" >&2
+        exit 1
+    fi
+
+    echo "$proto:$addr:$((10#$host)):$((10#$guest))"
+}
+
+# Remove PORTS entries matching "hostport" or "proto:hostport"
+remove_ports() {
+    local m="${1,,}" out="" e p a h g
+    local -a list
+    IFS=',' read -ra list <<< "$PORTS"
+    for e in "${list[@]}"; do
+        [[ -z "$e" ]] && continue
+        IFS=':' read -r p a h g <<< "$e"
+        if [[ "$m" == *:* ]]; then
+            [[ "$p:$h" == "$m" ]] && continue
+        else
+            [[ "$h" == "$m" ]] && continue
+        fi
+        out="${out:+$out,}$e"
+    done
+    PORTS="$out"
+}
+
+# Add a forward; an existing rule for the same proto + host port is replaced
+add_port() {
+    local spec p a h g
+    spec=$(normalize_port "$1")
+    IFS=':' read -r p a h g <<< "$spec"
+    remove_ports "$p:$h"
+    PORTS="${PORTS:+$PORTS,}$spec"
+}
+
+# PORTS -> ",hostfwd=proto:addr:host-:guest,..." for -netdev user
+ports_to_hostfwd() {
+    local e p a h g out=""
+    local -a list
+    IFS=',' read -ra list <<< "$PORTS"
+    for e in "${list[@]}"; do
+        [[ -z "$e" ]] && continue
+        IFS=':' read -r p a h g <<< "$e"
+        out+=",hostfwd=$p:$a:$h-:$g"
+    done
+    echo "$out"
+}
+
+# Fail early on host ports that are already bound (QEMU's own error is vague)
+check_ports() {
+    local e p a h g busy=0
+    local -a list
+    IFS=',' read -ra list <<< "$PORTS"
+    for e in "${list[@]}"; do
+        [[ -z "$e" ]] && continue
+        IFS=':' read -r p a h g <<< "$e"
+        if (( h < 1024 )) && [[ $EUID -ne 0 ]]; then
+            echo "[!] Host port $h is privileged; QEMU may fail to bind it as non-root"
+        fi
+        if command -v ss >/dev/null 2>&1; then
+            local flag="-Htln"; [[ "$p" == "udp" ]] && flag="-Huln"
+            if [[ -n "$(ss $flag "sport = :$h" 2>/dev/null)" ]]; then
+                echo "[-] Host $p port $h is already in use"
+                busy=1
+            fi
+        fi
+    done
+    [[ $busy -eq 0 ]] || exit 1
+}
+
 SHARES_OVERRIDDEN=0
 SHIFT_N=0
 
@@ -105,6 +210,13 @@ parse_common_opt() {
         --nic)      NIC="$2";                   SHIFT_N=2 ;;
         --mac)      MAC="$2";                   SHIFT_N=2 ;;
         --hostfwd)  HOSTFWD="$2";               SHIFT_N=2 ;;
+        --port)
+            [[ -n "${2+x}" ]] || { echo "[-] Missing value for $1"; exit 1; }
+            add_port "$2";                      SHIFT_N=2 ;;
+        --port-del)
+            [[ -n "${2+x}" ]] || { echo "[-] Missing value for $1"; exit 1; }
+            remove_ports "$2";                  SHIFT_N=2 ;;
+        --no-port)  PORTS="";                   SHIFT_N=1 ;;
         --gpu)      GPU="$2";                   SHIFT_N=2 ;;
         --display)  DISPLAY_TYPE="$2";          SHIFT_N=2 ;;
         --vnc)      VNC_DISPLAY="$2";           SHIFT_N=2 ;;
@@ -174,6 +286,14 @@ write_conf() {
             echo "HOSTFWD=$(printf %q "$HOSTFWD")  # active"
         else
             echo "HOSTFWD=$(printf %q "$HOSTFWD")  # inactive unless NET=user"
+        fi
+        echo "# PORTS: proto:[bindaddr]:hostport:guestport, comma separated (manage with --port / --port-del)"
+        # PORTS is validated to [a-z0-9.:,] so plain single quotes are safe
+        # and keep the line hand-editable (printf %q would escape the commas)
+        if [[ "$NET" == "user" ]]; then
+            echo "PORTS='$PORTS'  # active"
+        else
+            echo "PORTS='$PORTS'  # inactive unless NET=user"
         fi
         echo "GPU=$(printf %q "$GPU")"
         echo "DISPLAY_TYPE=$(printf %q "$DISPLAY_TYPE")"
@@ -485,6 +605,10 @@ boot_vm() {
         user)
             local NETDEV="user,id=n1"
             [[ -n "$HOSTFWD" ]] && NETDEV+=",hostfwd=${HOSTFWD//,/,hostfwd=}"
+            if [[ -n "$PORTS" ]]; then
+                check_ports
+                NETDEV+="$(ports_to_hostfwd)"
+            fi
             ARGS+=(-netdev "$NETDEV" -device "$NIC_DEV")
             ;;
         bridge)
@@ -498,6 +622,10 @@ boot_vm() {
             ARGS+=(-nic none)
             ;;
     esac
+
+    if [[ "$NET" != "user" && ( -n "$PORTS" || -n "$HOSTFWD" ) ]]; then
+        echo "[!] Port forwards ignored: they only apply with --net user"
+    fi
 
     # Display + GPU
     local GPU_DEV="$GPU"
@@ -574,6 +702,17 @@ boot_vm() {
     echo "    Machine : ${MACHINE:-<qemu default>}"
     echo "    OVMF    : $OVMF_CODE"
     echo "    Network : $NET ($NIC${MAC:+, $MAC})"
+    if [[ "$NET" == "user" && ( -n "$PORTS" || -n "$HOSTFWD" ) ]]; then
+        local e p a h g
+        local -a plist
+        IFS=',' read -ra plist <<< "$PORTS"
+        for e in "${plist[@]}"; do
+            [[ -z "$e" ]] && continue
+            IFS=':' read -r p a h g <<< "$e"
+            echo "    Forward : $p ${a:-0.0.0.0}:$h -> guest:$g"
+        done
+        [[ -n "$HOSTFWD" ]] && echo "    Forward : (raw) $HOSTFWD"
+    fi
     echo "    Display : $DISPLAY_TYPE / $GPU_DEV"
     if [[ "$DISPLAY_TYPE" == "spice" ]]; then
         local SPICE_AUTH="none"; [[ -n "$SPICE_PASS" ]] && SPICE_AUTH="password"
@@ -624,6 +763,11 @@ clone_vm() {
     # Give the clone its own MAC so bridged clones don't collide
     if grep -q '^MAC=' "$DST_DIR/vm.conf"; then
         sed -i "s/^MAC=.*/MAC=$(random_mac)/" "$DST_DIR/vm.conf"
+    fi
+
+    if grep -q '^PORTS=' "$DST_DIR/vm.conf" && ! grep -q "^PORTS=''" "$DST_DIR/vm.conf"; then
+        echo "[!] Clone inherited port forwards from $SRC; running both at once will clash."
+        echo "    Change them with: vm set $DST --no-port --port HOST:GUEST"
     fi
 
     echo "[+] Cloned $SRC -> $DST"
@@ -699,7 +843,13 @@ Options (create / set / boot):
   --bridge br0         (with --net bridge)
   --tap tap0           (with --net tap)
   --nic virtio-net-pci|e1000|e1000e|rtl8139|vmxnet3
-  --mac 52:54:00:..    --hostfwd tcp::2222-:22,tcp::8080-:80   (user net)
+  --mac 52:54:00:..
+  --port [tcp|udp:][bindaddr:]HOSTPORT[:GUESTPORT]   (user net, repeatable)
+                       e.g. --port 2222:22  --port udp:5353:53
+                            --port 127.0.0.1:8080:80   (localhost only)
+                       same proto + host port replaces the existing rule
+  --port-del HOSTPORT|proto:HOSTPORT   --no-port   (remove one / remove all)
+  --hostfwd tcp::2222-:22,tcp::8080-:80   (raw QEMU hostfwd, user net)
   --gpu virtio-vga-gl|virtio-vga|qxl-vga|VGA|none
   --display gtk-gl|gtk|sdl|vnc|spice|none   --vnc 0   (VNC display number)
   --spice-port 5900    --spice-addr 127.0.0.1   (with --display spice)
@@ -711,7 +861,9 @@ Options (create / set / boot):
 Examples:
 
   vm set win11 --net bridge --bridge br0 --nic e1000e
-  vm boot win11 --net user --hostfwd tcp::2222-:22
+  vm set kali --port 2222:22 --port 127.0.0.1:8080:80
+  vm set kali --port-del 8080
+  vm boot win11 --net user --port 3389
   vm boot ubuntu --display vnc --vnc 1 --gpu virtio-vga
   vm boot ubuntu --display spice --spice-port 5900 --gpu qxl-vga
   vm set win11 --machine q35 --ovmf-code /usr/share/OVMF/OVMF_CODE_4M.secboot.fd \\
